@@ -1,0 +1,23 @@
+# Development override: mount library_srv code so changes apply without rebuild.
+# Used automatically by: docker compose up
+# To run without mounts (production-like): docker compose -f docker-compose.yml up
+
+services:
+  library-service:
+    volumes:
+      - ./library_srv/app:/app/app:ro
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8002 --reload
+
+  analysis-worker:
+    volumes:
+      - ./library_srv/app:/app/app:ro
+      - library-cache-data:/data
+
+  diary-service:
+    volumes:
+      - ./diary_srv/app:/app/app:ro
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8003 --reload
+
+  generation-worker:
+    volumes:
+      - ./diary_srv/app:/app/app:ro

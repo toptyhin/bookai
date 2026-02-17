@@ -1,0 +1,384 @@
+services:
+  # ==========================================================================
+  # TRAEFIK - API Gateway
+  # ==========================================================================
+  traefik:
+    image: traefik:v3.6
+    container_name: traefik-gateway
+    command:
+      # Включаем веб-интерфейс (Dashboard) - удобно для отладки
+      - "--api.insecure=true"
+      # Указываем, что провайдер конфигурации - Docker
+      - "--providers.docker=true"
+      # Не показываем в Traefik все контейнеры автоматически (безопасность)
+      - "--providers.docker.exposedbydefault=false"
+      # Создаем точку входа для HTTP трафика (порт 80)
+      - "--entrypoints.web.address=:80"
+    ports:
+      # HTTP порт (доступ для пользователей)
+      - "80:80"
+      # Dashboard порт (админка Traefik, доступна на localhost:8080)
+      - "8080:8080"
+    volumes:
+      # Traefik должен иметь доступ к сокету Docker, чтобы видеть контейнеры
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - app-network
+
+  # ==========================================================================
+  # POSTGRESQL (Identity DB)
+  # ==========================================================================
+  postgres-identity:
+    image: postgres:16-alpine
+    container_name: postgres-identity
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: identity
+    ports:
+      - "5432:5432"  # Подключение с хоста: localhost:5432 (user: postgres, db: identity)
+    volumes:
+      - postgres-identity-data:/var/lib/postgresql/data
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d identity"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # ==========================================================================
+  # IDENTITY SERVICE (Порт 8001 внутри)
+  # ==========================================================================
+  identity-service:
+    build: ./identity_srv
+    container_name: identity-service
+    environment:
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres-identity:5432/identity
+      SECRET_KEY: ${SECRET_KEY:-change-me-in-production}
+      CORS_ORIGINS: '["http://localhost:5173","http://localhost","http://127.0.0.1"]'
+    depends_on:
+      postgres-identity:
+        condition: service_healthy
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.identity.rule=PathPrefix(`/api/v1/auth`)"
+      - "traefik.http.routers.identity.priority=10"
+      - "traefik.http.routers.identity.entrypoints=web"
+      - "traefik.http.services.identity.loadbalancer.server.port=8001"
+      - "traefik.http.middlewares.strip-auth.stripprefix.prefixes=/api/v1/auth"
+      - "traefik.http.routers.identity.middlewares=strip-auth@docker"
+    networks:
+      - app-network
+
+  # ==========================================================================
+  # REDIS (Celery broker)
+  # ==========================================================================
+  redis:
+    image: redis:7-alpine
+    container_name: redis
+    ports:
+      - "6379:6379"  # Подключение с хоста: redis-cli -h localhost -p 6379
+    networks:
+      - app-network
+
+  # ==========================================================================
+  # POSTGRESQL (Library DB)
+  # ==========================================================================
+  postgres-library:
+    image: postgres:16-alpine
+    container_name: postgres-library
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: library
+    ports:
+      - "5433:5432"  # Подключение с хоста: localhost:5433 (user: postgres, db: library)
+    volumes:
+      - postgres-library-data:/var/lib/postgresql/data
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d library"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # ==========================================================================
+  # MINIO (S3-compatible storage for books)
+  # ==========================================================================
+  minio:
+    image: minio/minio:latest
+    container_name: minio
+    command: server /data
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"   # S3 API с хоста
+      - "9001:9001"   # Web Console: http://localhost:9001
+    volumes:
+      - minio-data:/data
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.minio.rule=PathPrefix(`/storage`)"
+      - "traefik.http.routers.minio.priority=10"
+      - "traefik.http.routers.minio.entrypoints=web"
+      - "traefik.http.services.minio.loadbalancer.server.port=9000"
+      - "traefik.http.middlewares.strip-storage.stripprefix.prefixes=/storage"
+      - "traefik.http.routers.minio.middlewares=strip-storage@docker"
+    networks:
+      - app-network
+
+  # Create S3 buckets (books, diary) if they don't exist. Runs once after Minio is up.
+  minio-create-buckets:
+    image: minio/mc:latest
+    container_name: minio-create-buckets
+    entrypoint: ["/bin/sh"]
+    command: ["/scripts/create-minio-buckets.sh"]
+    volumes:
+      - ./scripts/create-minio-buckets.sh:/scripts/create-minio-buckets.sh:ro
+    environment:
+      MINIO_HOST: minio
+      MINIO_PORT: "9000"
+      MINIO_USER: minioadmin
+      MINIO_PASSWORD: minioadmin
+      MINIO_BUCKETS: "books diary"
+    depends_on:
+      minio:
+        condition: service_started
+    networks:
+      - app-network
+    restart: "no"
+
+  # ==========================================================================
+  # QDRANT (Vector DB for RAG)
+  # ==========================================================================
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: qdrant
+    ports:
+      - "6333:6333"   # REST API и Dashboard: http://localhost:6333/dashboard
+    volumes:
+      - qdrant-data:/qdrant/storage
+    networks:
+      - app-network
+
+  # ==========================================================================
+  # LIBRARY SERVICE (Порт 8002 внутри)
+  # ==========================================================================
+  library-service:
+    build: ./library_srv
+    container_name: library-service
+    environment:
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres-library:5432/library
+      SECRET_KEY: ${SECRET_KEY:-change-me-in-production}
+      CORS_ORIGINS: '["http://localhost:5173","http://localhost","http://127.0.0.1"]'
+      REDIS_URL: redis://redis:6379/0
+      S3_ENDPOINT_URL: http://minio:9000
+      S3_ACCESS_KEY: minioadmin
+      S3_SECRET_KEY: minioadmin
+      S3_BUCKET: books
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_VECTOR_SIZE: ${QDRANT_VECTOR_SIZE:-4096}
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY:-change-internal-api-key}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENROUTER_LLM_CONTEXT_LENGTH: ${OPENROUTER_LLM_CONTEXT_LENGTH:-8192}
+      EMBEDDING_MODEL_OPENROUTER: ${EMBEDDING_MODEL_OPENROUTER:-openai/text-embedding-3-small}
+    depends_on:
+      postgres-library:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      minio-create-buckets:
+        condition: service_completed_successfully
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.library.rule=PathPrefix(`/api/v1/library`)"
+      - "traefik.http.routers.library.priority=10"
+      - "traefik.http.routers.library.entrypoints=web"
+      - "traefik.http.services.library.loadbalancer.server.port=8002"
+      # Middleware для обрезки префикса /api/v1/library
+      - "traefik.http.middlewares.strip-library.stripprefix.prefixes=/api/v1/library"
+      - "traefik.http.routers.library.middlewares=strip-library@docker"
+    networks:
+      - app-network
+
+  # ==========================================================================
+  # ANALYSIS WORKER (Celery: book analysis pipeline)
+  # ==========================================================================
+  analysis-worker:
+    build: ./library_srv
+    container_name: analysis-worker
+    command: celery -A app.tasks.celery_app worker -Q library -l info
+    environment:
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres-library:5432/library
+      REDIS_URL: redis://redis:6379/0
+      S3_ENDPOINT_URL: http://minio:9000
+      S3_ACCESS_KEY: minioadmin
+      S3_SECRET_KEY: minioadmin
+      S3_BUCKET: books
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_VECTOR_SIZE: ${QDRANT_VECTOR_SIZE:-4096}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENROUTER_LLM_MODEL: ${OPENROUTER_LLM_MODEL:-}
+      OPENROUTER_LLM_CONTEXT_LENGTH: ${OPENROUTER_LLM_CONTEXT_LENGTH:-8192}
+      EMBEDDING_MODEL_OPENROUTER: ${EMBEDDING_MODEL_OPENROUTER:-openai/text-embedding-3-small}
+      EMBED_CACHE_PATH: /data/embed_response_cache.json
+    volumes:
+      - library-cache-data:/data
+    depends_on:
+      redis:
+        condition: service_started
+      postgres-library:
+        condition: service_started
+      minio:
+        condition: service_started
+      qdrant:
+        condition: service_started
+      minio-create-buckets:
+        condition: service_completed_successfully
+    networks:
+      - app-network
+
+  # ==========================================================================
+  # POSTGRESQL (Diary DB)
+  # ==========================================================================
+  postgres-diary:
+    image: postgres:16-alpine
+    container_name: postgres-diary
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: diary
+    ports:
+      - "5434:5432"  # host: localhost:5434 (user: postgres, db: diary)
+    volumes:
+      - postgres-diary-data:/var/lib/postgresql/data
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d diary"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # ==========================================================================
+  # DIARY ORCHESTRATOR (Порт 8003 внутри)
+  # ==========================================================================
+  diary-service:
+    build: ./diary_srv
+    container_name: diary-service
+    environment:
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres-diary:5432/diary
+      SECRET_KEY: ${SECRET_KEY:-change-me-in-production}
+      CORS_ORIGINS: '["http://localhost:5173","http://localhost","http://127.0.0.1"]'
+      REDIS_URL: redis://redis:6379/0
+      LIBRARY_SERVICE_URL: http://library-service:8002
+      DIARY_SERVICE_URL: http://diary-service:8003
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY:-change-internal-api-key}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENROUTER_LLM_CONTEXT_LENGTH: ${OPENROUTER_LLM_CONTEXT_LENGTH:-8192}
+      OPENROUTER_LLM_MODEL: ${OPENROUTER_LLM_MODEL:-}
+      OPENROUTER_IMAGE_MODEL: ${OPENROUTER_IMAGE_MODEL:-black-forest-labs/flux.2-klein-4b}
+      S3_ENDPOINT_URL: http://minio:9000
+      S3_ACCESS_KEY: minioadmin
+      S3_SECRET_KEY: minioadmin
+      S3_BUCKET: diary
+      S3_REGION: us-east-1
+      S3_DIARY_IMAGES_PREFIX: diary-images
+      S3_AVATAR_IMAGES_PREFIX: character-avatars
+      STORAGE_PUBLIC_URL: ${STORAGE_PUBLIC_URL:-http://localhost/storage}
+      INSTAGRAM_ENABLED: ${INSTAGRAM_ENABLED:-false}
+      INSTAGRAM_ACCESS_TOKEN: ${INSTAGRAM_ACCESS_TOKEN:-}
+      INSTAGRAM_USER_ID: ${INSTAGRAM_USER_ID:-}
+    depends_on:
+      postgres-diary:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      library-service:
+        condition: service_started
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.diary.rule=PathPrefix(`/api/v1/diary`)"
+      - "traefik.http.routers.diary.priority=10"
+      - "traefik.http.routers.diary.entrypoints=web"
+      - "traefik.http.services.diary.loadbalancer.server.port=8003"
+      - "traefik.http.middlewares.strip-diary.stripprefix.prefixes=/api/v1/diary"
+      - "traefik.http.routers.diary.middlewares=strip-diary@docker"
+    networks:
+      - app-network
+
+  # ==========================================================================
+  # GENERATION WORKER (Celery: diary planning + entry generation)
+  # ==========================================================================
+  generation-worker:
+    build: ./diary_srv
+    container_name: generation-worker
+    command: celery -A app.tasks.celery_app worker -Q diary -l info --pool=solo
+    environment:
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres-diary:5432/diary
+      REDIS_URL: redis://redis:6379/0
+      LIBRARY_SERVICE_URL: http://library-service:8002
+      DIARY_SERVICE_URL: http://diary-service:8003
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY:-change-internal-api-key}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENROUTER_LLM_CONTEXT_LENGTH: ${OPENROUTER_LLM_CONTEXT_LENGTH:-8192}
+      OPENROUTER_LLM_MODEL: ${OPENROUTER_LLM_MODEL:-}
+      OPENROUTER_IMAGE_MODEL: ${OPENROUTER_IMAGE_MODEL:-black-forest-labs/flux.2-klein-4b}
+      S3_ENDPOINT_URL: http://minio:9000
+      S3_ACCESS_KEY: minioadmin
+      S3_SECRET_KEY: minioadmin
+      S3_BUCKET: diary
+      S3_REGION: us-east-1
+      S3_DIARY_IMAGES_PREFIX: diary-images
+      S3_AVATAR_IMAGES_PREFIX: character-avatars
+      STORAGE_PUBLIC_URL: ${STORAGE_PUBLIC_URL:-http://localhost/storage}
+      INSTAGRAM_ENABLED: ${INSTAGRAM_ENABLED:-false}
+      INSTAGRAM_ACCESS_TOKEN: ${INSTAGRAM_ACCESS_TOKEN:-}
+      INSTAGRAM_USER_ID: ${INSTAGRAM_USER_ID:-}
+    depends_on:
+      redis:
+        condition: service_started
+      postgres-diary:
+        condition: service_started
+      diary-service:
+        condition: service_started
+      library-service:
+        condition: service_started
+      minio:
+        condition: service_started
+      minio-create-buckets:
+        condition: service_completed_successfully
+    networks:
+      - app-network
+
+  # ==========================================================================
+  # FRONTEND (SPA на порту 80 внутри контейнера)
+  # ==========================================================================
+  frontend:
+    build: ./frontend
+    container_name: frontend
+    labels:
+      - "traefik.enable=true"
+      # Роутер для всего остального трафика (главная страница и SPA)
+      # Приоритет ниже, чем у /auth, /library, /diary — их роутеры срабатывают первыми
+      - "traefik.http.routers.frontend.rule=PathPrefix(`/`)"
+      - "traefik.http.routers.frontend.entrypoints=web"
+      - "traefik.http.routers.frontend.priority=1"
+      - "traefik.http.services.frontend.loadbalancer.server.port=80"
+    networks:
+      - app-network
+
+networks:
+  app-network:
+    driver: bridge
+
+volumes:
+  postgres-identity-data:
+  postgres-library-data:
+  postgres-diary-data:
+  minio-data:
+  qdrant-data:
+  library-cache-data:
